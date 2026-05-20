@@ -1,0 +1,236 @@
+// Edge Function: create-member
+// Cria utilizador no Supabase Auth com username como identificador
+// Chamada pelo admin — requer service_role internamente
+
+import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+};
+
+serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
+
+  try {
+    // Cliente admin (service_role) — criado dentro da função com variáveis de ambiente
+    const adminClient = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+      { auth: { autoRefreshToken: false, persistSession: false } }
+    );
+
+    // Cliente do utilizador chamador — para verificar que é admin da empresa
+    const callerClient = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      Deno.env.get("SUPABASE_ANON_KEY") ?? "",
+      { global: { headers: { Authorization: req.headers.get("Authorization") ?? "" } } }
+    );
+
+    // Verificar que o chamador está autenticado
+    const { data: { user: caller }, error: callerErr } = await callerClient.auth.getUser();
+    if (callerErr || !caller) {
+      return new Response(JSON.stringify({ error: "Não autenticado" }), {
+        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+    }
+
+    const body = await req.json();
+    const { username, password, name, role, permissions, company_id, action, member_id, new_password } = body;
+
+    // ── CRIAR COLABORADOR ──────────────────────────────────────────────
+    if (action === "create" || !action) {
+      if (!username || !password || !company_id) {
+        return new Response(JSON.stringify({ error: "username, password e company_id são obrigatórios" }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      // Verificar que o chamador é dono da empresa
+      const { data: company } = await adminClient
+        .from("business_companies")
+        .select("owner_id")
+        .eq("id", company_id)
+        .single();
+
+      if (!company || company.owner_id !== caller.id) {
+        return new Response(JSON.stringify({ error: "Sem permissão para gerir esta empresa" }), {
+          status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      // Verificar username único dentro da empresa
+      const cleanUsername = username.toLowerCase().trim();
+      const { data: existing } = await adminClient
+        .from("business_members")
+        .select("id")
+        .eq("company_id", company_id)
+        .eq("username", cleanUsername)
+        .single();
+
+      if (existing) {
+        return new Response(JSON.stringify({ error: "Username já existe nesta empresa" }), {
+          status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      // Email fictício para o Supabase Auth
+      const fakeEmail = `${cleanUsername}@member.${company_id.slice(0,8)}.meucash.internal`;
+
+      // Criar utilizador no Auth
+      const { data: authUser, error: authErr } = await adminClient.auth.admin.createUser({
+        email: fakeEmail,
+        password,
+        email_confirm: true,
+        user_metadata: {
+          username: cleanUsername,
+          display_name: name || cleanUsername,
+          profile_type: "business_member",
+          company_id,
+        }
+      });
+
+      if (authErr) {
+        return new Response(JSON.stringify({ error: authErr.message }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      // Inserir/actualizar em business_members com user_id e username
+      const { data: member, error: memberErr } = await adminClient
+        .from("business_members")
+        .upsert({
+          company_id,
+          user_id: authUser.user.id,
+          username: cleanUsername,
+          name: name || cleanUsername,
+          email: fakeEmail,
+          role: role || "colaborador",
+          status: "active",
+          permissions: permissions ? JSON.stringify(permissions) : "{}",
+        }, { onConflict: "company_id,username" })
+        .select()
+        .single();
+
+      if (memberErr) {
+        // Limpar o utilizador Auth se o insert falhou
+        await adminClient.auth.admin.deleteUser(authUser.user.id);
+        return new Response(JSON.stringify({ error: memberErr.message }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      // Log da acção
+      await adminClient.from("business_member_logs").insert({
+        company_id,
+        member_id: member.id,
+        actor_id: caller.id,
+        action: "created",
+        detail: { role, username: cleanUsername }
+      });
+
+      return new Response(JSON.stringify({ success: true, member }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+    }
+
+    // ── ALTERAR SENHA ──────────────────────────────────────────────────
+    if (action === "reset_password") {
+      if (!member_id || !new_password) {
+        return new Response(JSON.stringify({ error: "member_id e new_password obrigatórios" }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      const { data: member } = await adminClient
+        .from("business_members")
+        .select("user_id, company_id")
+        .eq("id", member_id)
+        .single();
+
+      if (!member) return new Response(JSON.stringify({ error: "Membro não encontrado" }), {
+        status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+
+      // Verificar que o chamador é dono da empresa
+      const { data: comp } = await adminClient
+        .from("business_companies")
+        .select("owner_id")
+        .eq("id", member.company_id)
+        .single();
+
+      if (!comp || comp.owner_id !== caller.id) {
+        return new Response(JSON.stringify({ error: "Sem permissão" }), {
+          status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      const { error: pwErr } = await adminClient.auth.admin.updateUserById(member.user_id, {
+        password: new_password
+      });
+
+      if (pwErr) return new Response(JSON.stringify({ error: pwErr.message }), {
+        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+
+      await adminClient.from("business_member_logs").insert({
+        company_id: member.company_id,
+        member_id,
+        actor_id: caller.id,
+        action: "password_reset",
+        detail: {}
+      });
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+    }
+
+    // ── REMOVER COLABORADOR ────────────────────────────────────────────
+    if (action === "delete") {
+      if (!member_id) return new Response(JSON.stringify({ error: "member_id obrigatório" }), {
+        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+
+      const { data: member } = await adminClient
+        .from("business_members")
+        .select("user_id, company_id, username")
+        .eq("id", member_id)
+        .single();
+
+      if (!member) return new Response(JSON.stringify({ error: "Membro não encontrado" }), {
+        status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+
+      const { data: comp } = await adminClient
+        .from("business_companies")
+        .select("owner_id")
+        .eq("id", member.company_id)
+        .single();
+
+      if (!comp || comp.owner_id !== caller.id) {
+        return new Response(JSON.stringify({ error: "Sem permissão" }), {
+          status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" }
+        });
+      }
+
+      // Apagar da tabela e do Auth
+      await adminClient.from("business_members").delete().eq("id", member_id);
+      if (member.user_id) await adminClient.auth.admin.deleteUser(member.user_id);
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" }
+      });
+    }
+
+    return new Response(JSON.stringify({ error: "Acção desconhecida" }), {
+      status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" }
+    });
+
+  } catch (e) {
+    return new Response(JSON.stringify({ error: e.message }), {
+      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" }
+    });
+  }
+});

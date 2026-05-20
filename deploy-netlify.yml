@@ -1,0 +1,110 @@
+-- ═══════════════════════════════════════════════════
+--  MEUCASH BUSINESS — MIGRAÇÃO v37
+--  Permissões granulares por colaborador
+-- ═══════════════════════════════════════════════════
+
+-- 1. Adicionar coluna permissions à tabela business_members
+alter table public.business_members
+  add column if not exists permissions jsonb default '{}'::jsonb;
+
+-- 2. Adicionar coluna phone (para RH futuro)
+alter table public.business_members
+  add column if not exists phone text;
+
+-- 3. Adicionar coluna notes (notas internas do admin)
+alter table public.business_members
+  add column if not exists notes text;
+
+-- 4. Preencher permissões padrão por cargo nos registos existentes
+update public.business_members
+set permissions = case role
+  when 'admin' then '{"receitas":true,"despesas":true,"faturas":true,"cobrancas":true,"clientes":true,"rh":true,"relatorios":true,"aprovacoes":true}'::jsonb
+  when 'financeiro' then '{"receitas":true,"despesas":true,"faturas":true,"cobrancas":true,"clientes":true,"rh":false,"relatorios":true,"aprovacoes":false}'::jsonb
+  when 'rh' then '{"receitas":false,"despesas":false,"faturas":false,"cobrancas":false,"clientes":false,"rh":true,"relatorios":true,"aprovacoes":false}'::jsonb
+  when 'gestor' then '{"receitas":true,"despesas":true,"faturas":true,"cobrancas":true,"clientes":true,"rh":false,"relatorios":true,"aprovacoes":true}'::jsonb
+  when 'colaborador' then '{"receitas":false,"despesas":true,"faturas":false,"cobrancas":false,"clientes":false,"rh":false,"relatorios":false,"aprovacoes":false}'::jsonb
+  else '{}'::jsonb
+end
+where permissions = '{}'::jsonb or permissions is null;
+
+-- 5. Tabela de histórico de acções (opcional — para persistência server-side)
+create table if not exists public.business_member_logs (
+  id uuid primary key default gen_random_uuid(),
+  company_id uuid not null references public.business_companies(id) on delete cascade,
+  member_id uuid references public.business_members(id) on delete set null,
+  actor_id uuid references auth.users(id) on delete set null,
+  action text not null,
+  detail jsonb default '{}'::jsonb,
+  created_at timestamptz default now()
+);
+
+alter table public.business_member_logs enable row level security;
+
+create policy "member_logs_company_owner"
+on public.business_member_logs
+for all
+using (
+  exists (
+    select 1 from public.business_companies c
+    where c.id = business_member_logs.company_id
+    and c.owner_id = auth.uid()
+  )
+)
+with check (
+  exists (
+    select 1 from public.business_companies c
+    where c.id = business_member_logs.company_id
+    and c.owner_id = auth.uid()
+  )
+);
+
+-- Índices
+create index if not exists idx_business_members_company on public.business_members(company_id);
+create index if not exists idx_business_members_role on public.business_members(role);
+create index if not exists idx_business_member_logs_member on public.business_member_logs(member_id);
+
+-- ═══════════════════════════════════════════════════
+--  MIGRAÇÃO v38 — username + login de colaborador
+-- ═══════════════════════════════════════════════════
+
+-- Adicionar username à tabela business_members
+alter table public.business_members
+  add column if not exists username text;
+
+-- Username único por empresa
+create unique index if not exists idx_business_members_username_company
+  on public.business_members(company_id, username)
+  where username is not null;
+
+-- Índice para login rápido por username
+create index if not exists idx_business_members_user_id
+  on public.business_members(user_id);
+
+-- RLS: colaborador pode ver o seu próprio registo
+create policy "member_can_read_own"
+on public.business_members
+for select
+using (auth.uid() = user_id);
+
+-- RLS: colaborador pode actualizar o seu próprio email e nome
+create policy "member_can_update_own"
+on public.business_members
+for update
+using (auth.uid() = user_id)
+with check (auth.uid() = user_id);
+
+-- RLS: colaborador pode ler dados da sua empresa
+create policy "member_can_read_company"
+on public.business_companies
+for select
+using (
+  exists (
+    select 1 from public.business_members m
+    where m.company_id = business_companies.id
+    and m.user_id = auth.uid()
+    and m.status = 'active'
+  )
+);
+
+-- Tabela de logs já criada no v37 — apenas garantir política para colaboradores
+-- (colaboradores não lêem logs — só o admin)

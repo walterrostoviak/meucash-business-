@@ -1,0 +1,27 @@
+name: Deploy App (Netlify)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'app/**'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      - name: Deploy para Netlify
+        uses: nwtgck/actions-netlify@v3
+        with:
+          publish-dir: './app'
+          production-branch: main
+          production-deploy: true
+          deploy-message: "Deploy automático — ${{ github.sha }}"
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
